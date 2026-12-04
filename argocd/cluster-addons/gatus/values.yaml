@@ -1,5 +1,5 @@
 # Gatus status page. Config lives in the ConfigMap below; secrets come from the
-# out-of-band Secret `gatus-secrets` (keys DISCORD_WEBHOOK_URL,
+# out-of-band Secret `gatus-secrets` (keys NTFY_TOPIC,
 # BACKUP_HEARTBEAT_TOKEN, MATTER_HEALTH_TOKEN), which is NOT in git. Gatus expands ${VAR} in its
 # config file from the container environment.
 # History and external-endpoint results are kept in sqlite on a small local-path PVC.
@@ -97,8 +97,10 @@ configMaps:
         web:
           port: 8080
         alerting:
-          discord:
-            webhook-url: ${DISCORD_WEBHOOK_URL}
+          ntfy:
+            topic: ${NTFY_TOPIC}
+            url: https://ntfy.sh
+            priority: 4
             default-alert:
               failure-threshold: 3
               success-threshold: 2
@@ -113,7 +115,7 @@ configMaps:
           - "[RESPONSE_TIME] < 2000"
           - "[CERTIFICATE_EXPIRATION] > 168h"
           alerts:
-          - type: discord
+          - type: ntfy
         - name: Home Assistant
           group: apps
           url: https://hass.beaners.club
@@ -123,7 +125,7 @@ configMaps:
           - "[RESPONSE_TIME] < 2000"
           - "[CERTIFICATE_EXPIRATION] > 168h"
           alerts:
-          - type: discord
+          - type: ntfy
         - name: Homebridge
           group: apps
           url: https://homebridge.beaners.club
@@ -133,7 +135,7 @@ configMaps:
           - "[RESPONSE_TIME] < 2000"
           - "[CERTIFICATE_EXPIRATION] > 168h"
           alerts:
-          - type: discord
+          - type: ntfy
         external-endpoints:
         - name: Nightly backup
           group: host
@@ -141,7 +143,7 @@ configMaps:
           heartbeat:
             interval: 26h
           alerts:
-          - type: discord
+          - type: ntfy
             failure-threshold: 1
         - name: Disk health
           group: host
@@ -149,7 +151,7 @@ configMaps:
           heartbeat:
             interval: 192h
           alerts:
-          - type: discord
+          - type: ntfy
             failure-threshold: 1
         - name: Matter devices
           group: apps
@@ -157,7 +159,7 @@ configMaps:
           heartbeat:
             interval: 30m
           alerts:
-          - type: discord
+          - type: ntfy
             failure-threshold: 1
 
 persistence:
