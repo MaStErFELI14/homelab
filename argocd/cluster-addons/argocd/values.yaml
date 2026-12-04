@@ -30,35 +30,37 @@ notifications:
       memory: 48Mi
     limits:
       memory: 256Mi
-  # Secret is created out of band (key: discord-webhook-url) so the webhook URL stays out of git.
+  # Secret is created out of band (key: ntfy-url, the full topic URL) so the topic stays out of git.
   # The live Secret carries argocd.argoproj.io/sync-options: Prune=false.
   secret:
     create: false
   notifiers:
-    service.webhook.discord: |
-      url: $discord-webhook-url
+    service.webhook.ntfy: |
+      url: $ntfy-url
       headers:
-      - name: Content-Type
-        value: application/json
+      - name: Title
+        value: Argo CD
+      - name: Priority
+        value: "4"
   templates:
     template.app-sync-failed: |
       webhook:
-        discord:
+        ntfy:
           method: POST
           body: |
-            {"content": "Argo CD: sync FAILED for {{.app.metadata.name}} (sync={{.app.status.sync.status}}, health={{.app.status.health.status}}, rev={{if .app.status.sync.revisions}}{{index .app.status.sync.revisions (sub (len .app.status.sync.revisions) 1) | trunc 7}}{{else}}{{.app.status.sync.revision | default "" | trunc 7}}{{end}})"}
+            sync FAILED for {{.app.metadata.name}} (sync={{.app.status.sync.status}}, health={{.app.status.health.status}}, rev={{if .app.status.sync.revisions}}{{index .app.status.sync.revisions (sub (len .app.status.sync.revisions) 1) | trunc 7}}{{else}}{{.app.status.sync.revision | default "" | trunc 7}}{{end}})
     template.app-health-degraded: |
       webhook:
-        discord:
+        ntfy:
           method: POST
           body: |
-            {"content": "Argo CD: {{.app.metadata.name}} is DEGRADED (sync={{.app.status.sync.status}}, health={{.app.status.health.status}}, rev={{if .app.status.sync.revisions}}{{index .app.status.sync.revisions (sub (len .app.status.sync.revisions) 1) | trunc 7}}{{else}}{{.app.status.sync.revision | default "" | trunc 7}}{{end}})"}
+            {{.app.metadata.name}} is DEGRADED (sync={{.app.status.sync.status}}, health={{.app.status.health.status}}, rev={{if .app.status.sync.revisions}}{{index .app.status.sync.revisions (sub (len .app.status.sync.revisions) 1) | trunc 7}}{{else}}{{.app.status.sync.revision | default "" | trunc 7}}{{end}})
     template.app-sync-unknown: |
       webhook:
-        discord:
+        ntfy:
           method: POST
           body: |
-            {"content": "Argo CD: sync status UNKNOWN for {{.app.metadata.name}} (sync={{.app.status.sync.status}}, health={{.app.status.health.status}}, rev={{if .app.status.sync.revisions}}{{index .app.status.sync.revisions (sub (len .app.status.sync.revisions) 1) | trunc 7}}{{else}}{{.app.status.sync.revision | default "" | trunc 7}}{{end}})"}
+            sync status UNKNOWN for {{.app.metadata.name}} (sync={{.app.status.sync.status}}, health={{.app.status.health.status}}, rev={{if .app.status.sync.revisions}}{{index .app.status.sync.revisions (sub (len .app.status.sync.revisions) 1) | trunc 7}}{{else}}{{.app.status.sync.revision | default "" | trunc 7}}{{end}})
   triggers:
     trigger.on-sync-failed: |
       - when: app.status.operationState != nil and app.status.operationState.phase in ['Error', 'Failed']
@@ -72,7 +74,7 @@ notifications:
         send: [app-sync-unknown]
   subscriptions:
   - recipients:
-    - discord
+    - ntfy
     triggers:
     - on-sync-failed
     - on-health-degraded
