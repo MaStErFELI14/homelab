@@ -66,18 +66,28 @@ After each run the script reports to the Gatus external endpoint `host_nightly-b
 
 ### Off-box backups (restic to S3-compatible storage)
 
-After the local archive is written and k3s is back up, the script uploads it with `restic backup --tag k3s` to an encrypted repository (client-side encryption; the bucket only holds restic's data layout) and then prunes with `--keep-daily 14 --keep-weekly 4`. Failed uploads are retried 3 times with backoff. The local backup still counts, but the heartbeat then reports `success=false&error=offsite-upload-failed`, so Gatus alerts. The upload is enabled only when `RESTIC_REPOSITORY` is set in `/etc/default/k3s-backup` (0600, root). Variables (names only): `RESTIC_REPOSITORY` (`s3:<endpoint host>/<bucket>/k3s`), `RESTIC_PASSWORD`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION` (`auto` for Cloudflare R2). After a successful upload and prune the script also runs `restic stats --mode raw-data` and logs the repository size to the journal. If it exceeds `R2_MAX_BYTES` (optional, default 6000000000, about 6 GB, set in `/etc/default/k3s-backup`) the heartbeat is `success=false&error=r2-size-high` instead of success; the backup and upload still count and the script exits 0. Precedence when several things fail: `backup-failed` > `offsite-upload-failed` > `r2-size-high`. If `restic stats` itself fails, a warning is logged and no alert is sent (size unknown). As a second safeguard, also set a usage-based billing notification in the Cloudflare dashboard (Notifications) so storage growth is flagged even if the script cannot run. Install `restic` on the node (`apt install restic`) and run `restic init` once. **Store the restic password and the bucket keys in your password manager as well: without the password the off-box data is unrecoverable.**
+After the local archive is written and k3s is back up, the script streams it **uncompressed** into an encrypted restic repository under one fixed name, `k3s.tar` (`zstd -dc | restic backup --stdin --stdin-filename k3s.tar --tag k3s --compression auto`; client-side encryption, the bucket only holds restic's data layout). A fixed name and an uncompressed stream let restic dedupe the unchanged parts night to night and compress the rest itself. It then prunes with `forget --tag k3s --group-by host,tags --keep-daily 14 --keep-weekly 4 --prune`. `--group-by host,tags` matters: restic groups by path by default, and when the upload was the dated `.tar.zst` file every snapshot was its own group, so nothing was ever forgotten (65 snapshots, ~20 GB on R2 by 2026-12-07).
+
+Failed uploads are retried 3 times with backoff. The local backup still counts, but the heartbeat then reports `success=false&error=offsite-upload-failed`, so Gatus alerts. The upload is enabled only when `RESTIC_REPOSITORY` is set in `/etc/default/k3s-backup` (0600, root). Variables (names only): `RESTIC_REPOSITORY` (`s3:<endpoint host>/<bucket>/k3s`), `RESTIC_PASSWORD`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION` (`auto` for Cloudflare R2). Needs `restic` (`apt install restic`, `restic init` once; repository format 2 for compression) and `zstd`.
+
+Size limits (both optional, in `/etc/default/k3s-backup`; R2's free tier is 10 GB):
+- `R2_HARD_MAX_BYTES` (default 9000000000, about 9 GB), checked **before** uploading. Over it, the script prunes first; if the repository is still over (or its size can't be read), nothing is uploaded that night and the heartbeat is `success=false&error=r2-over-hard-cap`. The bucket can't grow past the cap.
+- `R2_MAX_BYTES` (default 6000000000, about 6 GB), checked after the upload. Over it, the heartbeat is `success=false&error=r2-size-high`. The upload still counts and the script exits 0.
+
+Precedence when several things fail: `backup-failed` > `r2-over-hard-cap` > `offsite-upload-failed` > `r2-size-high`. If `restic stats` fails after the upload, a warning is logged and no alert is sent (size unknown). Gatus alerts once per incident and stays quiet until the heartbeat succeeds again, so treat any backup alert as open until Gatus shows the endpoint green. As a second safeguard, also set a usage-based billing notification in the Cloudflare dashboard (Notifications). **Store the restic password and the bucket keys in your password manager as well: without the password the off-box data is unrecoverable.**
 
 Restore on a fresh node (install k3s of the same minor version first, then stop it):
 
 ```bash
 set -a; . /etc/default/k3s-backup; set +a   # or export the five variables by hand
 restic snapshots --tag k3s
-mkdir /var/tmp/restore && restic restore latest --tag k3s --target /var/tmp/restore
+mkdir -p /var/tmp/restore && restic dump latest /k3s.tar --tag k3s > /var/tmp/restore/k3s.tar
 systemctl stop k3s
-tar --zstd -xf "$(find /var/tmp/restore -name 'k3s-*.tar.zst')" -C /var/lib/rancher/k3s
+tar -xf /var/tmp/restore/k3s.tar -C /var/lib/rancher/k3s
 systemctl start k3s
 ```
+
+Snapshots taken before 2026-12-08 hold the compressed archive instead: `restic restore <snapshot-id> --target /var/tmp/restore`, then `tar --zstd -xf "$(find /var/tmp/restore -name 'k3s-*.tar.zst')" -C /var/lib/rancher/k3s`.
 
 Then check `kubectl get nodes`, Argo CD applications, certificates, and remove `/var/tmp/restore`. Use `restic restore <snapshot-id>` for an older snapshot, and `restic check` to verify the repository.
 

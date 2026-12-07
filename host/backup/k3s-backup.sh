@@ -14,6 +14,7 @@ GATUS_ENDPOINT_KEY=${GATUS_ENDPOINT_KEY:-host_nightly-backup}  # <group>_<name>,
 RESTIC_REPOSITORY=${RESTIC_REPOSITORY:-}                 # optional: unset = no off-box upload
 BACKUP_HEARTBEAT_TOKEN=${BACKUP_HEARTBEAT_TOKEN:-}       # optional: unset = no heartbeat
 R2_MAX_BYTES=${R2_MAX_BYTES:-6000000000}                 # optional: alert when the restic repo exceeds this (~6 GB; R2 free tier is 10 GB)
+R2_HARD_MAX_BYTES=${R2_HARD_MAX_BYTES:-9000000000}       # optional: above this (after a prune) nothing is uploaded, so the repo can't grow
 [ -f /etc/default/k3s-backup ] && . /etc/default/k3s-backup
 
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
@@ -80,13 +81,20 @@ echo "backup written: $out ($(du -h "$out" | cut -f1))"
 # credentials (RESTIC_PASSWORD, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
 # AWS_DEFAULT_REGION) come from /etc/default/k3s-backup and are never logged.
 # Failure does not fail the local backup but reports a failed heartbeat.
+#
+# The archive is streamed UNCOMPRESSED under one fixed name (k3s.tar): restic then dedupes the unchanged parts
+# night to night and compresses the rest itself (repo format v2). Uploading the .tar.zst file stored every night in
+# full (zstd output doesn't dedupe), and its changing file name put each snapshot in its own forget group, so
+# --keep-daily/--keep-weekly never removed anything (65 snapshots, ~20 GB by 2026-12-07). --group-by host,tags
+# keeps one retention group whatever the snapshot path is.
+FORGET=(forget --tag k3s --group-by "host,tags" --keep-daily 14 --keep-weekly 4 --prune --quiet)
+
 upload_offsite() {
   [ -n "$RESTIC_REPOSITORY" ] || return 0
-  export RESTIC_REPOSITORY RESTIC_PASSWORD AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION
   local attempt
   for attempt in 1 2 3; do
-    if restic backup "$out" --tag k3s --quiet &&
-       restic forget --tag k3s --keep-daily 14 --keep-weekly 4 --prune --quiet; then
+    if zstd -dcq "$out" | restic backup --stdin --stdin-filename k3s.tar --tag k3s --compression auto --quiet &&
+       restic "${FORGET[@]}"; then
       echo "offsite upload ok"
       return 0
     fi
@@ -96,12 +104,8 @@ upload_offsite() {
   return 1
 }
 
-# Repository size guard (keeps the bucket inside Cloudflare R2's free tier).
-# Sets size_high=1 when the repo exceeds R2_MAX_BYTES. If the stats command or
-# its parsing fails, a warning is logged and no alert is raised (size unknown).
-size_high=0
-check_repo_size() {
-  [ -n "$RESTIC_REPOSITORY" ] || return 0
+# Repository size in bytes on stdout, or nothing if unknown (stats or parsing failed; a warning is logged).
+repo_bytes() {
   local json bytes
   if ! json=$(restic stats --mode raw-data --json 2>/dev/null); then
     echo "WARNING: restic stats failed; repository size unknown" >&2
@@ -112,7 +116,35 @@ check_repo_size() {
     echo "WARNING: could not parse restic stats output; repository size unknown" >&2
     return 0
   fi
-  echo "restic repository size: $((bytes / 1048576)) MiB (limit $((R2_MAX_BYTES / 1048576)) MiB)"
+  printf '%s' "$bytes"
+}
+
+# Hard cap, checked BEFORE uploading: over R2_HARD_MAX_BYTES, prune first; if it is still over, upload nothing
+# (the bucket stays inside R2's free tier) and report r2-over-hard-cap.
+over_cap=0
+enforce_hard_cap() {
+  [ -n "$RESTIC_REPOSITORY" ] || return 0
+  local bytes
+  bytes=$(repo_bytes)
+  [ -n "$bytes" ] && [ "$bytes" -gt "$R2_HARD_MAX_BYTES" ] || return 0
+  echo "repository $((bytes / 1048576)) MiB is over the hard cap $((R2_HARD_MAX_BYTES / 1048576)) MiB; pruning first" >&2
+  restic "${FORGET[@]}" || true
+  bytes=$(repo_bytes)
+  if [ -z "$bytes" ] || [ "$bytes" -gt "$R2_HARD_MAX_BYTES" ]; then
+    echo "still over the hard cap (or size unknown after the prune): NOT uploading tonight" >&2
+    over_cap=1
+  fi
+  return 0
+}
+
+# Soft limit, checked after the upload: sets size_high=1 when the repo exceeds R2_MAX_BYTES.
+size_high=0
+check_repo_size() {
+  [ -n "$RESTIC_REPOSITORY" ] || return 0
+  local bytes
+  bytes=$(repo_bytes)
+  [ -n "$bytes" ] || return 0
+  echo "restic repository size: $((bytes / 1048576)) MiB (limit $((R2_MAX_BYTES / 1048576)) MiB, hard cap $((R2_HARD_MAX_BYTES / 1048576)) MiB)"
   if [ "$bytes" -gt "$R2_MAX_BYTES" ]; then
     echo "repository size exceeds limit" >&2
     size_high=1
@@ -120,9 +152,14 @@ check_repo_size() {
   return 0
 }
 
-# Exactly one heartbeat per run. Precedence: backup-failed (EXIT trap) >
+export RESTIC_REPOSITORY RESTIC_PASSWORD AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION
+enforce_hard_cap
+
+# Exactly one heartbeat per run. Precedence: backup-failed (EXIT trap) > r2-over-hard-cap >
 # offsite-upload-failed > r2-size-high. All of these still exit 0 except the first.
-if upload_offsite; then
+if [ "$over_cap" -eq 1 ]; then
+  heartbeat false r2-over-hard-cap
+elif upload_offsite; then
   check_repo_size
   if [ "$size_high" -eq 1 ]; then
     heartbeat false r2-size-high
