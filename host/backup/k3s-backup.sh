@@ -49,11 +49,22 @@ trap on_exit EXIT
 stopped=1
 systemctl stop k3s
 
-tar --zstd -cf "$out.partial" \
-  -C /var/lib/rancher/k3s \
-  server/db/state.db server/db/state.db-wal server/db/state.db-shm \
-  server/token server/agent-token server/tls server/cred \
-  storage 2>/dev/null || [ $? -eq 1 ]   # exit 1 = files changed while reading (PVC data); acceptable
+# state.db-wal/-shm exist only while sqlite has them open: k3s v1.36.7+ checkpoints and removes them on a
+# clean stop, so naming them unconditionally made tar exit 2 ("Cannot stat") and failed every backup.
+paths=(server/db/state.db)
+for f in server/db/state.db-wal server/db/state.db-shm; do
+  [ -e "/var/lib/rancher/k3s/$f" ] && paths+=("$f")
+done
+paths+=(server/token server/agent-token server/tls server/cred storage)
+
+# exit 1 = files changed while reading (PVC data); acceptable. Anything else fails the backup, with
+# tar's own message in the journal (no longer discarded).
+rc=0
+tar --zstd -cf "$out.partial" -C /var/lib/rancher/k3s "${paths[@]}" || rc=$?
+if [ "$rc" -gt 1 ]; then
+  echo "tar failed (exit $rc)" >&2
+  exit "$rc"
+fi
 
 mv "$out.partial" "$out"
 systemctl start k3s
