@@ -14,7 +14,9 @@ GATUS_ENDPOINT_KEY=${GATUS_ENDPOINT_KEY:-host_nightly-backup}  # <group>_<name>,
 RESTIC_REPOSITORY=${RESTIC_REPOSITORY:-}                 # optional: unset = no off-box upload
 BACKUP_HEARTBEAT_TOKEN=${BACKUP_HEARTBEAT_TOKEN:-}       # optional: unset = no heartbeat
 R2_MAX_BYTES=${R2_MAX_BYTES:-6000000000}                 # optional: alert when the restic repo exceeds this (~6 GB; R2 free tier is 10 GB)
-R2_HARD_MAX_BYTES=${R2_HARD_MAX_BYTES:-9000000000}       # optional: above this (after a prune) nothing is uploaded, so the repo can't grow
+R2_HARD_MAX_BYTES=${R2_HARD_MAX_BYTES:-9000000000}       # optional: rolling cap; oldest snapshots are dropped to stay under it
+R2_HEADROOM_BYTES=${R2_HEADROOM_BYTES:-1000000000}       # optional: room kept free under the cap for tonight's upload
+R2_MIN_SNAPSHOTS=${R2_MIN_SNAPSHOTS:-3}                  # optional: never roll below this many snapshots
 [ -f /etc/default/k3s-backup ] && . /etc/default/k3s-backup
 
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
@@ -119,21 +121,37 @@ repo_bytes() {
   printf '%s' "$bytes"
 }
 
-# Hard cap, checked BEFORE uploading: over R2_HARD_MAX_BYTES, prune first; if it is still over, upload nothing
-# (the bucket stays inside R2's free tier) and report r2-over-hard-cap.
+# Rolling cap, checked BEFORE uploading. Normal retention runs first; if the repo is still above
+# R2_HARD_MAX_BYTES - R2_HEADROOM_BYTES, the OLDEST snapshots are forgotten one at a time (prune after each) until
+# tonight's upload fits, never going below R2_MIN_SNAPSHOTS. Only if it still doesn't fit (or the size can't be read)
+# is nothing uploaded, with r2-over-hard-cap. Either way the bucket stays at or under the cap.
 over_cap=0
-enforce_hard_cap() {
+rolled=0
+oldest_snapshot() {
+  restic snapshots --tag k3s --json 2>/dev/null | grep -o '"short_id":"[0-9a-f]*"' | head -n1 | cut -d'"' -f4
+}
+snapshot_count() {
+  restic snapshots --tag k3s --json 2>/dev/null | grep -o '"short_id":"' | wc -l
+}
+make_room() {
   [ -n "$RESTIC_REPOSITORY" ] || return 0
-  local bytes
+  local target=$((R2_HARD_MAX_BYTES - R2_HEADROOM_BYTES)) bytes id
   bytes=$(repo_bytes)
-  [ -n "$bytes" ] && [ "$bytes" -gt "$R2_HARD_MAX_BYTES" ] || return 0
-  echo "repository $((bytes / 1048576)) MiB is over the hard cap $((R2_HARD_MAX_BYTES / 1048576)) MiB; pruning first" >&2
+  [ -n "$bytes" ] && [ "$bytes" -le "$target" ] && return 0
   restic "${FORGET[@]}" || true
-  bytes=$(repo_bytes)
-  if [ -z "$bytes" ] || [ "$bytes" -gt "$R2_HARD_MAX_BYTES" ]; then
-    echo "still over the hard cap (or size unknown after the prune): NOT uploading tonight" >&2
-    over_cap=1
-  fi
+  for _ in $(seq 1 100); do
+    bytes=$(repo_bytes)
+    [ -n "$bytes" ] || break
+    [ "$bytes" -le "$target" ] && return 0
+    [ "$(snapshot_count)" -gt "$R2_MIN_SNAPSHOTS" ] || break
+    id=$(oldest_snapshot)
+    [ -n "$id" ] || break
+    echo "repository $((bytes / 1048576)) MiB > $((target / 1048576)) MiB: dropping oldest snapshot $id"
+    restic forget --quiet "$id" && restic prune --quiet || break
+    rolled=$((rolled + 1))
+  done
+  echo "no room under the cap (or size unknown): NOT uploading tonight" >&2
+  over_cap=1
   return 0
 }
 
@@ -144,7 +162,7 @@ check_repo_size() {
   local bytes
   bytes=$(repo_bytes)
   [ -n "$bytes" ] || return 0
-  echo "restic repository size: $((bytes / 1048576)) MiB (limit $((R2_MAX_BYTES / 1048576)) MiB, hard cap $((R2_HARD_MAX_BYTES / 1048576)) MiB)"
+  echo "restic repository size: $((bytes / 1048576)) MiB (limit $((R2_MAX_BYTES / 1048576)) MiB, cap $((R2_HARD_MAX_BYTES / 1048576)) MiB), $(snapshot_count) snapshots"
   if [ "$bytes" -gt "$R2_MAX_BYTES" ]; then
     echo "repository size exceeds limit" >&2
     size_high=1
@@ -153,7 +171,8 @@ check_repo_size() {
 }
 
 export RESTIC_REPOSITORY RESTIC_PASSWORD AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION
-enforce_hard_cap
+make_room
+[ "$rolled" -gt 0 ] && echo "rolled off $rolled old snapshot(s) to stay under the cap"
 
 # Exactly one heartbeat per run. Precedence: backup-failed (EXIT trap) > r2-over-hard-cap >
 # offsite-upload-failed > r2-size-high. All of these still exit 0 except the first.
