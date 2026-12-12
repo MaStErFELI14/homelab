@@ -41,3 +41,6 @@ readinessProbe: null
 extraArgs:
   - --listen-address
   - 127.0.0.1
+  # Allow firmware from the CSA test-net DCL (vendor beta OTA images). Updates are only offered,
+  # never installed automatically. Remove to go back to production-only firmware.
+  - --enable-test-net-dcl
